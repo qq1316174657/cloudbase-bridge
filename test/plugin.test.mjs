@@ -126,7 +126,7 @@ test("config hook declares provider with catalog; ??= preserves user config", as
   assert.ok(!models["deepseek-v4.1-flash-1017"].disabled, "verified 1017 must be enabled by default");
   assert.ok(!models["hy3"].disabled && !models["hy4-preview"].disabled && !models["deepseek-v4.1-flash"].disabled);
   assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017");
-  assert.equal(models["hy3"].tool_call, false);
+  assert.equal(models["hy3"].tool_call, true); // PATCH: tool-calling enabled
 
   // Second run must not overwrite user config.
   const userCfg = { provider: { cloudbase: { name: "Mine", models: { custom: {} } } } };
@@ -161,12 +161,16 @@ test("auth hook exposes provider id, api method and login prompts", async () => 
   const method = hooks.auth.methods[0];
   assert.equal(method.type, "api");
   const promptKeys = method.prompts.map((p) => p.key);
-  assert.deepEqual(promptKeys, ["envId", "region", "functionName"]);
+  assert.deepEqual(promptKeys, ["envId", "region", "functionName", "streamBaseUrl"]);
   assert.equal(method.prompts[0].validate("cloud1-abcdefgh"), undefined);
   assert.notEqual(method.prompts[0].validate("bad id!"), undefined);
   assert.equal(method.prompts[2].validate(""), undefined, "empty function name falls back to aiProxy");
   assert.equal(method.prompts[2].validate("my_proxy-1"), undefined);
   assert.notEqual(method.prompts[2].validate("1bad"), undefined);
+  assert.equal(method.prompts[3].validate(""), undefined, "empty streamBaseUrl = streaming off");
+  assert.equal(method.prompts[3].validate("https://env-123.ap-shanghai.app.tcloudbase.com/aiproxy-formal"), undefined);
+  assert.notEqual(method.prompts[3].validate("not a url"), undefined);
+  assert.notEqual(method.prompts[3].validate("ftp://example.com/x"), undefined);
 });
 
 test("loader returns empty config when not signed in", async () => {
@@ -396,10 +400,10 @@ test("payload limit counts UTF-8 bytes, not JavaScript string length (CJK conten
     const okRes = await doFetch(chatBody({ messages: [{ role: "user", content: "你好，世界" }] }));
     assert.equal(okRes.status, 200);
 
-    // 200_000 CJK chars: only 200_000 UTF-16 code units (below the 512 KiB
-    // limit, so a naive .length check would forward it), but ~600_000 UTF-8
-    // bytes (over the limit).
-    const cjk = "好".repeat(200_000);
+    // PATCH: limit raised to 8 MiB (tools.4). 3_200_000 CJK chars: 3_200_000
+    // UTF-16 code units (below the 8 MiB limit, so a naive .length check
+    // would forward it), but ~9_600_000 UTF-8 bytes (over the limit).
+    const cjk = "好".repeat(3_200_000);
     assert.ok(cjk.length < _internal.DEFAULT_MAX_EVENT_BYTES, "precondition: string length is under the limit");
     assert.ok(
       new TextEncoder().encode(cjk).byteLength > _internal.DEFAULT_MAX_EVENT_BYTES,
@@ -413,7 +417,7 @@ test("payload limit counts UTF-8 bytes, not JavaScript string length (CJK conten
     const match = payload.error.message.match(/too large \((\d+) bytes; limit (\d+) bytes\)/);
     assert.ok(match, `error message must report byte counts with byte units: ${payload.error.message}`);
     assert.ok(Number(match[1]) > Number(match[2]), "reported size must exceed the limit");
-    assert.ok(Number(match[1]) > 600_000, "reported size must be the UTF-8 byte count, not the char count");
+    assert.ok(Number(match[1]) > 9_500_000, "reported size must be the UTF-8 byte count, not the char count");
   } finally {
     gw.restore();
   }
@@ -545,4 +549,189 @@ test("nothing in logs or error payloads contains the API key or message content"
   } finally {
     gw.restore();
   }
+});
+
+/* ---------------- PATCH: tool calling end-to-end ---------------- */
+
+function aiProxyToolCompletion() {
+  return {
+    id: "chatcmpl-tool001",
+    object: "chat.completion",
+    created: 1_762_700_000,
+    model: "deepseek-v4.1-flash-1017",
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_00_test",
+              type: "function",
+              function: { name: "run_commands", arguments: "{\"commands\":[\"pwd\"]}" },
+            },
+          ],
+        },
+        finish_reason: "tool_calls",
+      },
+    ],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  };
+}
+
+const SAMPLE_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "run_commands",
+      description: "Run shell commands",
+      parameters: { type: "object", properties: { commands: { type: "array", items: { type: "string" } } }, required: ["commands"] },
+    },
+  },
+];
+
+test("PATCH: tools and max_tokens are forwarded to aiProxy; tool_calls surface in JSON reply", async () => {
+  const { hooks } = await makePlugin();
+  const gw = mockGateway(async () => new Response(JSON.stringify(aiProxyToolCompletion()), { status: 200 }));
+  try {
+    const doFetch = await loaderFetch(hooks);
+    const res = await doFetch(
+      chatBody({ model: "deepseek-v4.1-flash-1017", tools: SAMPLE_TOOLS, max_tokens: 1234 }),
+    );
+    assert.equal(res.status, 200);
+    // Upstream invoke event must carry tools + max_tokens now.
+    const event = JSON.parse(gw.calls[0].init.body);
+    assert.deepEqual(event.tools, SAMPLE_TOOLS);
+    assert.equal(event.max_tokens, 1234);
+    // Downstream reply must carry the structured tool_calls.
+    const payload = await res.json();
+    const choice = payload.choices[0];
+    assert.equal(choice.finish_reason, "tool_calls");
+    assert.equal(choice.message.tool_calls[0].function.name, "run_commands");
+    assert.equal(choice.message.tool_calls[0].function.arguments, "{\"commands\":[\"pwd\"]}");
+  } finally {
+    gw.restore();
+  }
+});
+
+test("PATCH: tool_calls are synthesized into the SSE stream", async () => {
+  const { hooks } = await makePlugin();
+  const gw = mockGateway(async () => new Response(JSON.stringify(aiProxyToolCompletion()), { status: 200 }));
+  try {
+    const doFetch = await loaderFetch(hooks);
+    const res = await doFetch(chatBody({ model: "deepseek-v4.1-flash-1017", tools: SAMPLE_TOOLS, stream: true }));
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(text.includes('"tool_calls"'), "SSE must contain tool_calls deltas");
+    assert.ok(text.includes("run_commands"), "SSE must contain the tool name");
+    assert.ok(text.includes("pwd"), "SSE must contain the arguments");
+    assert.ok(text.includes('"finish_reason":"tool_calls"'), "final frame must end with tool_calls");
+  } finally {
+    gw.restore();
+  }
+});
+
+/* ---------------- PATCH tools.2: image model routing ---------------- */
+
+test("PATCH tools.2: selecting the image model turns chat into an aiProxy image call", async () => {
+  const { hooks } = await makePlugin();
+  const gw = mockGateway(
+    async () =>
+      new Response(
+        JSON.stringify({
+          created: 1_762_700_000,
+          model: "HY-Image-3.0-Plus-4090-Tob-v1.0",
+          data: [{ url: "https://example.com/cat.png", revised_prompt: "an orange cat" }],
+        }),
+        { status: 200 },
+      ),
+  );
+  try {
+    const doFetch = await loaderFetch(hooks);
+    const res = await doFetch(
+      chatBody({
+        model: "HY-Image-3.0-Plus-4090-Tob-v1.0",
+        messages: [
+          { role: "user", content: "先聊点别的" },
+          { role: "assistant", content: "好的" },
+          { role: "user", content: "画一只坐在窗台上的橘猫" },
+        ],
+      }),
+    );
+    assert.equal(res.status, 200);
+    const event = JSON.parse(gw.calls[0].init.body);
+    assert.equal(event.action, "image");
+    assert.equal(event.prompt, "画一只坐在窗台上的橘猫");
+    const payload = await res.json();
+    const content = payload.choices[0].message.content;
+    assert.ok(content.includes("![生成的图片](https://example.com/cat.png)"), "reply must embed the image as markdown");
+    assert.equal(payload.choices[0].finish_reason, "stop");
+  } finally {
+    gw.restore();
+  }
+});
+
+/* ---------------- PATCH tools.3: auto models are first-class ---------------- */
+
+test("PATCH tools.3: auto model ids are in the catalog and forwarded untouched", async () => {
+  const { hooks } = await makePlugin();
+  const cfg = {};
+  await hooks.config(cfg);
+  assert.ok(cfg.provider.cloudbase.models["auto"], "auto must be declared");
+  assert.ok(cfg.provider.cloudbase.models["auto-hy4"], "auto-hy4 must be declared");
+
+  const gw = mockGateway(async () => new Response(JSON.stringify(aiProxyCompletion("ok")), { status: 200 }));
+  try {
+    const doFetch = await loaderFetch(hooks);
+    const res = await doFetch(chatBody({ model: "auto-hy4" }));
+    assert.equal(res.status, 200);
+    const event = JSON.parse(gw.calls[0].init.body);
+    assert.equal(event.model, "auto-hy4", "function resolves the auto variant, plugin just forwards");
+  } finally {
+    gw.restore();
+  }
+});
+
+/* ---------------- PATCH tools.4: history sanitizing ---------------- */
+
+test("PATCH tools.4: old image data and huge contents are shrunk, recent messages untouched", async () => {
+  const { _internal } = await import("../src/index.ts").catch(() => ({}));
+  const mod = await import("../dist/index.js").catch(() => null);
+  const sanitize = (mod && mod._internal && mod._internal.sanitizeMessages) || _internal.sanitizeMessages;
+  assert.equal(typeof sanitize, "function", "sanitizeMessages must be exported via _internal");
+
+  const bigBase64 = "data:image/png;base64," + "A".repeat(300_000);
+  const messages = [
+    { role: "system", content: "sys" },
+    { role: "user", content: [{ type: "image_url", image_url: { url: bigBase64 } }, { type: "text", text: "看看这张图" }] },
+    { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "viewImage", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call_1", content: bigBase64 },
+    { role: "assistant", content: "x".repeat(10_000) },
+    { role: "user", content: "继续" },
+    { role: "assistant", content: "好的" },
+    { role: "user", content: "再画一张" },
+    { role: "assistant", content: "画好了" },
+    { role: "user", content: "最新问题" },
+    { role: "assistant", content: "最新回复" },
+    { role: "user", content: "当前问题" },
+    { role: "assistant", content: "当前回复" },
+    { role: "user", content: "最后的问题" },
+  ];
+  const out = sanitize(messages);
+  assert.equal(out.length, messages.length, "message count preserved");
+  // Old image part replaced by a short placeholder.
+  assert.equal(out[1].content[0].type, "text");
+  assert.ok(!JSON.stringify(out[1]).includes("AAAA"), "old base64 must be gone");
+  // Tool pairing structure preserved (ids untouched).
+  assert.equal(out[3].tool_call_id, "call_1");
+  assert.ok(!String(out[3].content).includes("AAAA"), "old tool result base64 must be gone");
+  // Long old text truncated (index 4 is older than the recent-8 window).
+  assert.ok(out[4].content.length < 5000, "old long text truncated");
+  // Recent messages (last 8) untouched.
+  assert.equal(out[13].content, "最后的问题");
+  assert.equal(out[6].content, "好的");
+  // Short histories pass through by reference.
+  const short = [{ role: "user", content: "hi" }];
+  assert.equal(sanitize(short), short);
 });

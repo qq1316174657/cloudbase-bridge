@@ -49,7 +49,7 @@
  * Version & constants (single source of truth; no imports allowed —  *
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
-export const PLUGIN_VERSION = "0.2.4-tools.10";
+export const PLUGIN_VERSION = "0.2.4-tools.11";
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
 const PROVIDER_ID = "cloudbase";
@@ -1269,6 +1269,29 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                                     return undefined; // empty -> default
                                 if (!isValidFunctionName(v))
                                     return "Function names must match ^[a-zA-Z][a-zA-Z0-9_-]{0,58}[a-zA-Z0-9]$";
+                                return undefined;
+                            },
+                        },
+                        {
+                            // PATCH (tools.11): tools.10 taught the fetch path to read
+                            // streamBaseUrl from account metadata but never declared a
+                            // prompt for it, so users had no field to type it into.
+                            type: "text",
+                            key: "streamBaseUrl",
+                            message: "流式入口地址 / Streaming endpoint base URL (optional; e.g. https://<envId>-<id>.ap-shanghai.app.tcloudbase.com/aiproxy-formal; leave empty = no streaming)",
+                            validate: (value) => {
+                                const v = typeof value === "string" ? value.trim() : "";
+                                if (v.length === 0)
+                                    return undefined; // empty -> streaming off
+                                let u;
+                                try {
+                                    u = new URL(v);
+                                }
+                                catch {
+                                    return "Must be a valid URL";
+                                }
+                                if (u.protocol !== "https:" && u.protocol !== "http:")
+                                    return "Must be an http(s) URL";
                                 return undefined;
                             },
                         },
