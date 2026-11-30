@@ -17,6 +17,21 @@
  * into OpenAI Chat Completions responses and synthesizes SSE frames when the
  * agent requested `stream: true`.
  *
+ * PATCH (tools.10): optional true-streaming mode. When the plugin option
+ * `streamBaseUrl` is set (the base URL of the aiProxy formal HTTP cloud
+ * function, e.g. https://<env>-<appid>.ap-shanghai.app.tcloudbase.com/
+ * aiproxy-formal), chat requests go there as plain OpenAI Chat
+ * Completions instead of being wrapped into a function invocation:
+ * - upstream answers `text/event-stream` and the agent asked for
+ *   streaming -> the SSE body is passed through chunk by chunk (no
+ *   client-side synthesis);
+ * - upstream answers JSON (the HTTP function delegates image/takeover
+ *   turns to aiProxy and returns a one-shot completion) -> the existing
+ *   JSON adaptation path handles it, synthesizing SSE only then;
+ * - image-model requests and the aiProxy ping keep using the event
+ *   function invocation, unchanged. Without `streamBaseUrl`, behavior
+ *   is exactly the pre-tools.10 one-shot bridge.
+ *
  * Magpie plugin contract (verified against https://usemagpie.ai/docs/zh/plugins
  * on 2026-11-09):
  * - The module must only export the plugin entry function(s); every exported
@@ -34,7 +49,7 @@
  * Version & constants (single source of truth; no imports allowed —  *
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
-export const PLUGIN_VERSION = "0.2.4-tools.9";
+export const PLUGIN_VERSION = "0.2.4-tools.10";
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
 const PROVIDER_ID = "cloudbase";
@@ -113,6 +128,16 @@ function gatewayBase(cfg) {
 }
 function invokeUrl(cfg) {
     return `${gatewayBase(cfg)}/v1/functions/${encodeURIComponent(cfg.functionName)}`;
+}
+/**
+ * PATCH (tools.10): chat completions URL of the formal HTTP streaming
+ * function. `streamBaseUrl` is the function's public base URL (its
+ * tcloudbaseapp route), without a trailing slash.
+ */
+function streamUrl(cfg) {
+    if (!cfg.streamBaseUrl)
+        return null;
+    return `${cfg.streamBaseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
 }
 /**
  * Combine the agent's AbortSignal with our own timeout. Uses
@@ -347,31 +372,170 @@ function buildInvokeEvent(body, model) {
     if (typeof body.max_tokens === "number" && Number.isFinite(body.max_tokens)) {
         event.max_tokens = body.max_tokens;
     }
-    if (Array.isArray(body.tools) && body.tools.length > 0) {
-        // PATCH (tools.8): for auto models, drop the client's native generateImage
-        // tool before forwarding. aicode's native image tool expects an
-        // images-API-shaped reply; this chain answers with a chat completion, so
-        // the tool reports "drew nothing" (with the image URL truncated) and the
-        // model retries it in a loop. In auto mode the aiProxy state machine and
-        // its server-side generate_image tool cover image generation end-to-end,
-        // so the native tool is only a trap. Other models keep it untouched.
-        const isAuto = /^auto(-.+)?$/.test(model);
-        const kept = isAuto
-            ? body.tools.filter((t) => {
-                if (!isPlainObject(t))
-                    return true;
-                const fn = isPlainObject(t.function) ? t.function : null;
-                const name = fn && typeof fn.name === "string" ? fn.name : typeof t.name === "string" ? t.name : "";
-                return name !== "generateImage";
-            })
-            : body.tools;
-        if (kept.length > 0)
-            event.tools = kept;
-    }
+    const keptTools = forwardTools(body, model);
+    if (keptTools)
+        event.tools = keptTools;
     if (typeof body.tool_choice !== "undefined") {
         event.tool_choice = body.tool_choice;
     }
     return event;
+}
+/**
+ * PATCH (tools.8, factored out in tools.10): the client tools to forward
+ * upstream, or null when there is nothing to send. For auto models, drop
+ * the client's native generateImage tool: aicode's native image tool
+ * expects an images-API-shaped reply; this chain answers with a chat
+ * completion, so the tool reports "drew nothing" (with the image URL
+ * truncated) and the model retries it in a loop. In auto mode the aiProxy
+ * state machine and its server-side generate_image tool cover image
+ * generation end-to-end, so the native tool is only a trap. Other models
+ * keep it untouched. Shared by the event-invoke body and the tools.10
+ * streaming body so both chains apply the identical filter.
+ */
+function forwardTools(body, model) {
+    if (!Array.isArray(body.tools) || body.tools.length === 0)
+        return null;
+    const isAuto = /^auto(-.+)?$/.test(model);
+    const kept = isAuto
+        ? body.tools.filter((t) => {
+            if (!isPlainObject(t))
+                return true;
+            const fn = isPlainObject(t.function) ? t.function : null;
+            const name = fn && typeof fn.name === "string" ? fn.name : typeof t.name === "string" ? t.name : "";
+            return name !== "generateImage";
+        })
+        : body.tools;
+    return kept.length > 0 ? kept : null;
+}
+/**
+ * PATCH (tools.10): the OpenAI-shaped body for the formal HTTP streaming
+ * function. Unlike buildInvokeEvent (an event payload for the event
+ * function), this is a plain Chat Completions request: the HTTP function
+ * speaks OpenAI natively, including `stream` and `top_p` naming.
+ */
+function buildStreamChatBody(body, model) {
+    const out = {
+        model,
+        messages: sanitizeMessages(body.messages),
+        stream: body.stream === true,
+    };
+    if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
+        out.temperature = body.temperature;
+    }
+    if (typeof body.top_p === "number" && Number.isFinite(body.top_p)) {
+        out.top_p = body.top_p;
+    }
+    if (typeof body.max_tokens === "number" && Number.isFinite(body.max_tokens)) {
+        out.max_tokens = body.max_tokens;
+    }
+    const keptTools = forwardTools(body, model);
+    if (keptTools)
+        out.tools = keptTools;
+    if (typeof body.tool_choice !== "undefined") {
+        out.tool_choice = body.tool_choice;
+    }
+    return out;
+}
+/**
+ * PATCH (tools.10): fold an SSE stream body into a one-shot normalized
+ * completion. Only used when the agent did NOT ask for streaming but the
+ * upstream answered with SSE anyway (defensive; the HTTP function honors
+ * the requested stream flag, so this should not normally happen).
+ * Accumulates content / reasoning_content deltas and tool_calls by index
+ * (arguments concatenated), and keeps the last finish_reason and usage.
+ */
+function foldSseToCompletion(text, fallbackModel) {
+    let id = "";
+    let created = 0;
+    let model = fallbackModel;
+    let content = "";
+    let reasoning = "";
+    let finishReason = "stop";
+    let usage = null;
+    const callsByIndex = new Map();
+    let sawFrame = false;
+    for (const line of text.split(/\r?\n/)) {
+        if (!line.startsWith("data:"))
+            continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]")
+            continue;
+        let frame;
+        try {
+            frame = JSON.parse(data);
+        }
+        catch {
+            continue;
+        }
+        if (!isPlainObject(frame))
+            continue;
+        sawFrame = true;
+        if (typeof frame.id === "string" && frame.id)
+            id = frame.id;
+        if (typeof frame.created === "number")
+            created = frame.created;
+        if (typeof frame.model === "string" && frame.model)
+            model = frame.model;
+        if (isPlainObject(frame.usage)) {
+            usage = {
+                prompt_tokens: typeof frame.usage.prompt_tokens === "number" ? frame.usage.prompt_tokens : 0,
+                completion_tokens: typeof frame.usage.completion_tokens === "number" ? frame.usage.completion_tokens : 0,
+                total_tokens: typeof frame.usage.total_tokens === "number" ? frame.usage.total_tokens : 0,
+            };
+        }
+        const choices = Array.isArray(frame.choices) ? frame.choices : [];
+        const first = choices.length > 0 && isPlainObject(choices[0]) ? choices[0] : null;
+        if (!first)
+            continue;
+        if (typeof first.finish_reason === "string" && first.finish_reason)
+            finishReason = first.finish_reason;
+        const delta = isPlainObject(first.delta) ? first.delta : null;
+        if (!delta)
+            continue;
+        if (typeof delta.content === "string")
+            content += delta.content;
+        if (typeof delta.reasoning_content === "string")
+            reasoning += delta.reasoning_content;
+        if (Array.isArray(delta.tool_calls)) {
+            for (const rawCall of delta.tool_calls) {
+                if (!isPlainObject(rawCall))
+                    continue;
+                const idx = typeof rawCall.index === "number" ? rawCall.index : 0;
+                const rec = callsByIndex.get(idx) ?? { id: "", name: "", args: "" };
+                if (typeof rawCall.id === "string" && rawCall.id)
+                    rec.id = rawCall.id;
+                const fn = isPlainObject(rawCall.function) ? rawCall.function : null;
+                if (fn) {
+                    if (typeof fn.name === "string" && fn.name)
+                        rec.name = fn.name;
+                    if (typeof fn.arguments === "string")
+                        rec.args += fn.arguments;
+                }
+                callsByIndex.set(idx, rec);
+            }
+        }
+    }
+    if (!sawFrame)
+        return null;
+    const toolCalls = callsByIndex.size > 0
+        ? [...callsByIndex.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, rec], i) => ({
+            id: rec.id || `call_${i}`,
+            type: "function",
+            function: { name: rec.name, arguments: rec.args },
+        }))
+        : null;
+    return {
+        id: id || `chatcmpl-${Date.now().toString(36)}`,
+        created: created || Math.floor(Date.now() / 1000),
+        model,
+        content,
+        reasoning: reasoning ? reasoning : null,
+        toolCalls,
+        finishReason,
+        usage,
+    };
 }
 /** PATCH (tools.2): last user message's text, used as the image prompt. */
 function lastUserText(messages) {
@@ -701,7 +865,20 @@ function resolveAccountConfig(auth, options, inputMagpieOptions) {
         ? timeoutRaw
         : DEFAULT_TIMEOUT_MS;
     const gatewayBaseRaw = readMetadataString(mergedOptions, "gatewayBaseUrl");
-    return { apiKey, envId, functionName, region, timeoutMs, gatewayBaseUrl: gatewayBaseRaw };
+    // PATCH (tools.10): optional true-streaming endpoint config. Read from
+    // the same places as gatewayBaseUrl (auth metadata wins over options).
+    const streamBaseRaw = readMetadataString(metadata, "streamBaseUrl") ?? readMetadataString(mergedOptions, "streamBaseUrl");
+    const streamAccessKeyRaw = readMetadataString(metadata, "streamAccessKey") ?? readMetadataString(mergedOptions, "streamAccessKey");
+    return {
+        apiKey,
+        envId,
+        functionName,
+        region,
+        timeoutMs,
+        gatewayBaseUrl: gatewayBaseRaw,
+        streamBaseUrl: streamBaseRaw ? streamBaseRaw.replace(/\/+$/, "") : undefined,
+        streamAccessKey: streamAccessKeyRaw,
+    };
 }
 /* ------------------------------------------------------------------ *
  * The bridge fetch (loader.fetch implementation).                    *
@@ -714,6 +891,128 @@ function decodeBody(body) {
     if (body instanceof ArrayBuffer)
         return new TextDecoder().decode(new Uint8Array(body));
     return "";
+}
+/**
+ * PATCH (tools.10): bridge fetch for the formal HTTP streaming function
+ * (used only when `streamBaseUrl` is configured and the model is not the
+ * image model). Sends a plain OpenAI Chat Completions body and:
+ * - SSE upstream + streaming agent -> true chunk-by-chunk passthrough;
+ * - SSE upstream + non-streaming agent -> folded into one completion;
+ * - JSON upstream (delegated image/takeover turns) -> the same JSON
+ *   adaptation as the event path (error envelope mapping included),
+ *   synthesizing SSE only when the agent asked for streaming.
+ */
+async function streamBridgeFetch(ctx, body, model, rawModel, init, startedAt) {
+    const { cfg, log } = ctx;
+    const url = streamUrl(cfg);
+    if (!url) {
+        return errorResponse(500, "streamBaseUrl is configured but no stream URL could be built.", { code: "STREAM_CONFIG" });
+    }
+    const wantStream = body.stream === true;
+    const payload = JSON.stringify(buildStreamChatBody(body, model));
+    const payloadBytes = new TextEncoder().encode(payload).byteLength;
+    if (payloadBytes > DEFAULT_MAX_EVENT_BYTES) {
+        return errorResponse(413, `Conversation payload too large (${payloadBytes} bytes; limit ${DEFAULT_MAX_EVENT_BYTES} bytes). Trim the history and retry.`, { code: "PAYLOAD_TOO_LARGE" });
+    }
+    log("debug", `stream invoke model=${model} stream=${wantStream} bytes=${payloadBytes}`);
+    const timeoutSignal = AbortSignal.timeout(cfg.timeoutMs);
+    const signal = combineSignals(init?.signal, timeoutSignal);
+    const headers = {
+        "content-type": "application/json",
+        accept: "text/event-stream, application/json",
+        "user-agent": USER_AGENT,
+        authorization: `Bearer ${cfg.apiKey}`,
+    };
+    if (cfg.streamAccessKey)
+        headers["x-stream-key"] = cfg.streamAccessKey;
+    let upstream;
+    try {
+        upstream = await fetch(url, { method: "POST", headers, body: payload, signal });
+    }
+    catch (error) {
+        if (init?.signal?.aborted) {
+            // The agent cancelled; propagate the abort so the gateway cleans up.
+            throw error;
+        }
+        if (timeoutSignal.aborted) {
+            log("warn", `stream invoke timeout after ${cfg.timeoutMs} ms (model=${model})`);
+            return errorResponse(504, `CloudBase streaming function timed out after ${Math.round(cfg.timeoutMs / 1000)} s. Raise options.timeoutMs.`, { code: "INVOKE_TIMEOUT" });
+        }
+        const reason = error instanceof Error ? truncate(error.message, 200) : "unknown network error";
+        log("error", `stream invoke network failure: ${reason}`);
+        return errorResponse(502, `Could not reach the CloudBase streaming function: ${reason}`, { code: "NETWORK_ERROR" });
+    }
+    if (!upstream.ok) {
+        const text = await upstream.text().catch(() => "");
+        let parsed = null;
+        try {
+            parsed = JSON.parse(text);
+        }
+        catch {
+            /* not JSON: fall through to the gateway mapper */
+        }
+        if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
+            // OpenAI-style error envelope from the HTTP function itself.
+            const msg = typeof parsed.error.message === "string" ? truncate(parsed.error.message, 400) : `HTTP ${upstream.status}`;
+            const code = typeof parsed.error.code === "string" ? parsed.error.code : String(upstream.status);
+            // The HTTP function's 401 means a stream access-key mismatch, not
+            // a dead CloudBase login; surfacing 401 would make the gateway
+            // discard a healthy login (see the header contract), so map to 502.
+            const status = upstream.status === 401 ? 502 : upstream.status;
+            log("warn", `stream invoke failed status=${upstream.status} code=${code}`);
+            return errorResponse(status, msg, { code });
+        }
+        const mapped = mapGatewayError(upstream.status, parseGatewayErrorBody(text));
+        log("warn", `stream invoke failed status=${upstream.status} (gateway-shaped error)`);
+        return mapped;
+    }
+    const contentType = upstream.headers.get("content-type") ?? "";
+    if (contentType.includes("text/event-stream")) {
+        if (wantStream && upstream.body) {
+            // True passthrough: the function's frames are already OpenAI
+            // chunks terminated by [DONE]; forward the body untouched.
+            log("info", `stream passthrough open model=${model} ${Date.now() - startedAt} ms to first headers`);
+            return new Response(upstream.body, {
+                status: 200,
+                headers: {
+                    "content-type": "text/event-stream; charset=utf-8",
+                    "cache-control": "no-cache",
+                    "x-accel-buffering": "no",
+                },
+            });
+        }
+        const text = await upstream.text();
+        const folded = foldSseToCompletion(text, model);
+        if (!folded) {
+            log("error", "streaming function returned an unreadable SSE body");
+            return errorResponse(502, "Streaming function returned an unreadable SSE body.", { code: "INVALID_FUNCTION_RESPONSE" });
+        }
+        log("info", `stream folded model=${model} ${Date.now() - startedAt} ms`);
+        return jsonCompletionResponse(folded, rawModel);
+    }
+    // JSON upstream: the HTTP function delegated this turn to aiProxy
+    // (image intent / takeover) and answered with a one-shot completion.
+    const responseText = await upstream.text();
+    let functionResult;
+    try {
+        functionResult = JSON.parse(responseText);
+    }
+    catch {
+        log("error", "streaming function returned non-JSON body");
+        return errorResponse(502, `Streaming function returned a non-JSON body (starts with: ${truncate(responseText.slice(0, 24), 60)}).`, { code: "INVALID_FUNCTION_JSON" });
+    }
+    if (isPlainObject(functionResult) && isPlainObject(functionResult.error)) {
+        const mapped = mapFunctionError(functionResult.error, upstream.headers.get("x-request-id") ?? undefined);
+        log("warn", `streaming function error envelope: ${typeof functionResult.error.code === "string" ? functionResult.error.code : "unknown"}`);
+        return mapped;
+    }
+    const completion = normalizeCompletion(functionResult);
+    if (!completion) {
+        log("error", "streaming function reply is not a Chat Completions object");
+        return errorResponse(502, "Streaming function reply is missing `choices[0].message`.", { code: "INVALID_FUNCTION_RESPONSE" });
+    }
+    log("info", `stream json model=${model} ${Date.now() - startedAt} ms`);
+    return wantStream ? sseResponse(completion, rawModel) : jsonCompletionResponse(completion, rawModel);
 }
 async function bridgeFetch(input, init) {
     const { cfg, log } = this;
@@ -745,6 +1044,12 @@ async function bridgeFetch(input, init) {
         return errorResponse(404, `Model "${truncate(model, 64)}" is not in the CloudBase Bridge catalog. Known models: ${known}.`, { code: "MODEL_NOT_ALLOWED" });
     }
     const stream = body.stream === true;
+    // PATCH (tools.10): with a streaming endpoint configured, chat models
+    // go to the formal HTTP function (true SSE passthrough). The image
+    // model keeps the event-invoke path below.
+    if (cfg.streamBaseUrl && model !== IMAGE_MODEL_ID) {
+        return streamBridgeFetch({ cfg, log }, body, model, rawModel, init, startedAt);
+    }
     // PATCH (tools.2): the image model turns the chat into an image call.
     const event = model === IMAGE_MODEL_ID ? buildImageEvent(body) : buildInvokeEvent(body, model);
     const payload = JSON.stringify(event);
@@ -1051,6 +1356,9 @@ export const _internal = {
     normalizeModel,
     resolveAccountConfig,
     buildInvokeEvent,
+    buildStreamChatBody,
+    foldSseToCompletion,
+    streamUrl,
     sanitizeMessages,
     normalizeCompletion,
     chunkText,
