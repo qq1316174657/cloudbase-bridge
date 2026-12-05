@@ -49,7 +49,7 @@
  * Version & constants (single source of truth; no imports allowed —  *
  * this file is bundled standalone into dist/index.js).               *
  * ------------------------------------------------------------------ */
-export const PLUGIN_VERSION = "0.2.4-tools.11";
+export const PLUGIN_VERSION = "0.2.4-tools.12";
 /** Requested provider id. If Magpie already uses it, the host renames the
  * provider to `cloudbase-plugin`; both prefixes are accepted on input. */
 const PROVIDER_ID = "cloudbase";
@@ -1212,6 +1212,16 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
             cfg.provider ??= {};
             cfg.provider[PROVIDER_ID] ??= {
                 name: "CloudBase Bridge",
+                // PATCH (tools.12): ask the gateway to relay the client's request
+                // to our fetch exactly as sent. Upstream magpie (2026-12-05 main)
+                // only does that for providers whose config entry declares
+                // `passthrough: true` (host reads cfg.passthrough in info());
+                // without it the gateway rebuilds the request body and the
+                // aiProxy function's last-user-message image-intent detection
+                // silently stops firing, so drawing requests degrade to plain
+                // chat. The assignment after this block covers a pre-existing
+                // provider entry, where `??=` alone would not add the flag.
+                passthrough: true,
                 // Chat Completions is the API the gateway speaks to our fetch.
                 npm: "@ai-sdk/openai-compatible",
                 // loader.baseURL always overrides this; keep a harmless placeholder.
@@ -1230,6 +1240,10 @@ export const CloudbaseBridge = async (input = {}, options = {}) => {
                     },
                 ])),
             };
+            // PATCH (tools.12): see the passthrough note in the defaults above;
+            // a pre-existing provider entry keeps its own fields, it only gains
+            // the flag the new gateway requires.
+            cfg.provider[PROVIDER_ID].passthrough = true;
         },
         auth: {
             provider: PROVIDER_ID,
